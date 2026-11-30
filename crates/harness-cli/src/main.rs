@@ -51,7 +51,7 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(short, long)]
         provider: Option<String>,
-        #[arg(short, long)]
+        #[arg(short = 'm', long)]
         prompt: Option<String>,
         #[arg(short, long)]
         yes: bool,
@@ -106,7 +106,10 @@ async fn main() -> anyhow::Result<()> {
                 Ok(s) => s,
                 Err(_) => {
                     println!("Session not found locally in .harness. Attempting import from agy discovery...");
-                    import_agy_session(&session_id, &ws)?
+                    let imported = import_agy_session(&session_id, &ws)?;
+                    let p = save_session(&imported)?;
+                    println!("Imported and persisted to {:?}", p);
+                    imported
                 }
             };
 

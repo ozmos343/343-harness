@@ -47,6 +47,7 @@ pub async fn run_interactive_loop(
             let parts: Vec<&str> = input.split_whitespace().collect();
             match parts[0] {
                 "/exit" | "/quit" => {
+                    let _ = save_session(&session);
                     println!("Exiting session. State saved.");
                     break;
                 }
