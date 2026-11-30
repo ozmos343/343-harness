@@ -1,0 +1,228 @@
+use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use crate::config::PoolEntry;
+use crate::error::ProviderError;
+use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tracing::{debug, warn};
+
+pub struct OpenAIAdapter;
+
+#[async_trait]
+impl ProviderAdapter for OpenAIAdapter {
+    async fn complete(
+        &self,
+        client: &reqwest::Client,
+        entry: &PoolEntry,
+        api_key: Option<&str>,
+        session: &CanonicalSession,
+        tools: &[ToolDefinition],
+    ) -> Result<CompletionResponse, ProviderError> {
+        let base = entry.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{}/chat/completions", base)
+        } else {
+            format!("{}/v1/chat/completions", base)
+        };
+
+        let mut req_messages = Vec::new();
+
+        // System prompt
+        if !session.system_prompt.is_empty() {
+            req_messages.push(json!({
+                "role": "system",
+                "content": session.system_prompt
+            }));
+        }
+
+        // Canonical messages
+        for msg in &session.messages {
+            match msg.role {
+                Role::System => {
+                    req_messages.push(json!({
+                        "role": "system",
+                        "content": msg.content
+                    }));
+                }
+                Role::User => {
+                    req_messages.push(json!({
+                        "role": "user",
+                        "content": msg.content
+                    }));
+                }
+                Role::Assistant => {
+                    let mut obj = json!({
+                        "role": "assistant"
+                    });
+                    if !msg.content.is_empty() {
+                        obj["content"] = json!(msg.content);
+                    }
+                    if !msg.tool_calls.is_empty() {
+                        let calls: Vec<Value> = msg
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments_json.to_string()
+                                    }
+                                })
+                            })
+                            .collect();
+                        obj["tool_calls"] = json!(calls);
+                    }
+                    req_messages.push(obj);
+                }
+                Role::Tool => {
+                    req_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": msg.tool_call_id.clone().unwrap_or_else(|| "call_0".to_string()),
+                        "content": msg.content
+                    }));
+                }
+            }
+        }
+
+        let mut body = json!({
+            "model": entry.model,
+            "messages": req_messages,
+        });
+
+        if entry.supports_tools && !tools.is_empty() {
+            let tools_json: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = json!(tools_json);
+        }
+
+        let mut req = client.post(&url).json(&body);
+        if let Some(key) = api_key {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
+
+        debug!("Sending OpenAI request to {} (model: {})", url, entry.model);
+
+        let res = req.send().await.map_err(|e| ProviderError::Network {
+            message: e.to_string(),
+        })?;
+
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+
+        if !res.status().is_success() {
+            let text = res.text().await.unwrap_or_default();
+            let retry_after = headers
+                .get("retry-after")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+
+            if status == 429 || text.to_lowercase().contains("quota") || text.to_lowercase().contains("rate limit") {
+                return Err(ProviderError::RateLimitOrQuota {
+                    status,
+                    retry_after,
+                    message: text,
+                });
+            } else if status >= 500 {
+                return Err(ProviderError::ServerFault {
+                    status,
+                    message: text,
+                });
+            } else if status == 401 || status == 403 {
+                return Err(ProviderError::AuthOrBilling {
+                    status,
+                    message: text,
+                });
+            } else if status == 400 {
+                return Err(ProviderError::BadRequest {
+                    status,
+                    message: text,
+                });
+            } else {
+                return Err(ProviderError::Other(format!(
+                    "HTTP {}: {}",
+                    status, text
+                )));
+            }
+        }
+
+        let res_json: Value = res.json().await.map_err(|e| ProviderError::Other(e.to_string()))?;
+
+        let choice = res_json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| ProviderError::Other("Empty choices in response".to_string()))?;
+
+        let message = choice.get("message").ok_or_else(|| {
+            ProviderError::Other("No message in choice".to_string())
+        })?;
+
+        let content = message
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut tool_calls = Vec::new();
+        if let Some(calls_arr) = message.get("tool_calls").and_then(|tc| tc.as_array()) {
+            for tc in calls_arr {
+                let id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_gen")
+                    .to_string();
+                let func = tc.get("function").unwrap_or(&Value::Null);
+                let name = func
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let args_str = func
+                    .get("arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let args_json = serde_json::from_str(args_str).unwrap_or(Value::Null);
+
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments_json: args_json,
+                });
+            }
+        }
+
+        let input_tokens = res_json
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+
+        let output_tokens = res_json
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+
+        Ok(CompletionResponse {
+            content,
+            tool_calls,
+            input_tokens,
+            output_tokens,
+        })
+    }
+}

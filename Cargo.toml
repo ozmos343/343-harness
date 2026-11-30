@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/agy-session",
+    "crates/router",
+    "crates/tools",
+    "crates/harness-cli",
+]
+resolver = "2"
+
+[workspace.dependencies]
+tokio = { version = "1.41", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+anyhow = "1.0"
+walkdir = "2.5"
+regex = "1.11"
+dirs = "5.0"
+colored = "2.1"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive"] }

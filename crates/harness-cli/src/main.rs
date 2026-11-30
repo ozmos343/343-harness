@@ -1,0 +1,162 @@
+use agy_session::discovery::list_agy_sessions;
+use agy_session::importer::import_agy_session;
+use agy_session::models::{CanonicalSession, PlanState, SessionSource};
+use agy_session::rules::load_system_rules;
+use agy_session::storage::{load_session, save_session};
+use clap::{Parser, Subcommand};
+use colored::*;
+use loop_runner::run_interactive_loop;
+use router::config::load_router_config;
+use router::health::load_router_state;
+use router::pool::PoolRouter;
+use std::path::{Path, PathBuf};
+use tools::gate::PermissionPolicy;
+use tools::registry::ToolRegistry;
+use ui::{print_banner, print_pool_status};
+use uuid::Uuid;
+
+mod loop_runner;
+mod ui;
+
+#[derive(Parser, Debug)]
+#[command(name = "harness", author, version, about = "Local Multi-Provider Rust Coding Harness for Windows")]
+struct Cli {
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// List native and discovered Windows agy sessions
+    Sessions {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Resume an existing session or import from agy
+    Resume {
+        session_id: String,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(short, long)]
+        provider: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Start a new session in the workspace
+    Run {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(short, long)]
+        provider: Option<String>,
+        #[arg(short, long)]
+        prompt: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Display configured pool entries, health, and cooldown state
+    Status,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    print_banner();
+
+    let router_config = load_router_config(cli.config.as_deref())?;
+
+    match cli.command {
+        Commands::Sessions { workspace } => {
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            println!("Scanning for sessions (workspace: {:?})...\n", ws);
+            let sessions = list_agy_sessions(Some(&ws));
+
+            if sessions.is_empty() {
+                println!("No sessions found.");
+                return Ok(());
+            }
+
+            println!("{:<38} {:<10} {:<10} {:<24} {}", "SESSION ID", "KIND", "MESSAGES", "UPDATED", "TITLE / PREVIEW");
+            println!("{}", "-".repeat(110));
+
+            for s in sessions {
+                let kind_str = format!("{:?}", s.kind);
+                let updated = s.updated_at.as_deref().unwrap_or("unknown");
+                let preview = s.title.or(s.preview).unwrap_or_default();
+                println!("{:<38} {:<10} {:<10} {:<24} {}", s.session_id.bright_cyan(), kind_str, s.message_count, updated, preview.dimmed());
+            }
+            println!();
+        }
+
+        Commands::Status => {
+            let state = load_router_state(None);
+            print_pool_status(&router_config, &state, None);
+        }
+
+        Commands::Resume {
+            session_id,
+            workspace,
+            provider,
+            yes,
+        } => {
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let session = match load_session(&ws, &session_id) {
+                Ok(s) => s,
+                Err(_) => {
+                    println!("Session not found locally in .harness. Attempting import from agy discovery...");
+                    import_agy_session(&session_id, &ws)?
+                }
+            };
+
+            let policy = if yes { PermissionPolicy::Auto } else { PermissionPolicy::Ask };
+            let mut registry = ToolRegistry::new(policy);
+            registry.load_mcp_servers(&ws).await;
+
+            let mut router = PoolRouter::new(router_config);
+            if let Some(p) = provider {
+                router.pinned_entry = Some(p);
+            }
+
+            run_interactive_loop(session, router, registry, None).await?;
+        }
+
+        Commands::Run {
+            workspace,
+            provider,
+            prompt,
+            yes,
+        } => {
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let (system_prompt, active_skills) = load_system_rules(&ws);
+            let session_id = format!("sess_{}", Uuid::new_v4());
+
+            let session = CanonicalSession {
+                session_id: session_id.clone(),
+                source: SessionSource::Native,
+                workspace_root: ws.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                system_prompt,
+                active_skills,
+                plan_state: PlanState::default(),
+                messages: Vec::new(),
+                provider_events: Vec::new(),
+            };
+
+            let policy = if yes { PermissionPolicy::Auto } else { PermissionPolicy::Ask };
+            let mut registry = ToolRegistry::new(policy);
+            registry.load_mcp_servers(&ws).await;
+
+            let mut router = PoolRouter::new(router_config);
+            if let Some(p) = provider {
+                router.pinned_entry = Some(p);
+            }
+
+            run_interactive_loop(session, router, registry, prompt).await?;
+        }
+    }
+
+    Ok(())
+}
