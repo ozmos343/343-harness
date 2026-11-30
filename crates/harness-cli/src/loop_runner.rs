@@ -1,4 +1,4 @@
-use crate::ui::print_pool_status;
+use crate::ui::{print_pool_status, print_ledger_summary};
 use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
 use agy_session::storage::save_session;
 use colored::*;
@@ -19,7 +19,7 @@ pub async fn run_interactive_loop(
     println!("{} {}", "Workspace:".bold(), session.workspace_root.display());
     println!("{} {}\n", "System rules loaded:".bold(), session.system_prompt.lines().count());
 
-    println!("Type your instructions below. Commands: /provider <name>, /status, /compact, /skills, /exit\n");
+    println!("Type your instructions below. Commands: /provider <name>, /status, /ledger, /compact, /skills, /exit\n");
 
     let mut next_prompt = initial_prompt;
 
@@ -53,6 +53,11 @@ pub async fn run_interactive_loop(
                 }
                 "/status" => {
                     print_pool_status(&router.config, &router.state, router.pinned_entry.as_deref());
+                    print_ledger_summary(&router.ledger);
+                    continue;
+                }
+                "/ledger" => {
+                    print_ledger_summary(&router.ledger);
                     continue;
                 }
                 "/provider" => {

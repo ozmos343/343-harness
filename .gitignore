@@ -4,3 +4,7 @@
 .harness/
 .DS_Store
 Thumbs.db
+
+providers.toml
+*.env
+*.local

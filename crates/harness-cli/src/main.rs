@@ -12,7 +12,7 @@ use router::pool::PoolRouter;
 use std::path::{Path, PathBuf};
 use tools::gate::PermissionPolicy;
 use tools::registry::ToolRegistry;
-use ui::{print_banner, print_pool_status};
+use ui::{print_banner, print_pool_status, print_ledger_summary};
 use uuid::Uuid;
 
 mod loop_runner;
@@ -58,6 +58,11 @@ enum Commands {
     },
     /// Display configured pool entries, health, and cooldown state
     Status,
+    /// Display persistent API token usage, costs, and key quota state
+    Ledger {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -93,6 +98,16 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => {
             let state = load_router_state(None);
             print_pool_status(&router_config, &state, None);
+            let ledger_path = router::ledger::default_ledger_path(None);
+            let ledger = router::ledger::Ledger::load(Some(&ledger_path));
+            print_ledger_summary(&ledger);
+        }
+
+        Commands::Ledger { workspace } => {
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let ledger_path = router::ledger::default_ledger_path(Some(&ws));
+            let ledger = router::ledger::Ledger::load(Some(&ledger_path));
+            print_ledger_summary(&ledger);
         }
 
         Commands::Resume {

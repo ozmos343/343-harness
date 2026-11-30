@@ -12,11 +12,14 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use crate::ledger::Ledger;
 
 pub struct PoolRouter {
     pub config: RouterConfig,
     pub state: RouterState,
+    pub ledger: Ledger,
     client: Client,
     openai_adapter: Arc<OpenAIAdapter>,
     anthropic_adapter: Arc<AnthropicAdapter>,
@@ -38,9 +41,12 @@ impl PoolRouter {
             .clone()
             .map(OllamaRouter::new);
 
+        let ledger = Ledger::load(None);
+
         Self {
             config,
             state,
+            ledger,
             client,
             openai_adapter: Arc::new(OpenAIAdapter),
             anthropic_adapter: Arc::new(AnthropicAdapter),
@@ -132,99 +138,168 @@ impl PoolRouter {
             )
             .await;
 
-            let api_key = candidate
-                .api_key_env
-                .as_ref()
-                .and_then(|var| std::env::var(var).ok());
+            let keys = candidate.resolved_keys();
+            let keys_to_try: Vec<(Option<String>, String)> = if keys.is_empty() {
+                vec![(None, "none".to_string())]
+            } else {
+                keys.into_iter().map(|(k, a)| (Some(k), a)).collect()
+            };
 
             let adapter: Arc<dyn ProviderAdapter> = match candidate.protocol.as_str() {
                 "anthropic" => self.anthropic_adapter.clone(),
                 "gemini" => self.gemini_adapter.clone(),
-                _ => self.openai_adapter.clone(), // openai, ollama, etc.
+                _ => self.openai_adapter.clone(), // openai, groq, mistral, openrouter, ollama
             };
 
-            info!(
-                "Routing turn to entry '{}' (protocol: {}, model: {})",
-                candidate.name, candidate.protocol, candidate.model
-            );
+            let mut all_keys_rate_limited = true;
 
-            let res = adapter
-                .complete(
-                    &self.client,
-                    &candidate,
-                    api_key.as_deref(),
-                    session,
-                    tools,
-                )
-                .await;
-
-            let now = Utc::now().timestamp() as u64;
-
-            match res {
-                Ok(response) => {
-                    self.state.record_success(&candidate.name);
-                    let _ = save_router_state(&self.state, None);
-
-                    session.provider_events.push(ProviderEvent {
-                        timestamp: Utc::now().to_rfc3339(),
-                        entry_name: candidate.name.clone(),
-                        model: candidate.model.clone(),
-                        event_kind: "selected".to_string(),
-                        detail: format!(
-                            "Success (in_tokens: {:?}, out_tokens: {:?})",
-                            response.input_tokens, response.output_tokens
-                        ),
-                    });
-
-                    return Ok((response, candidate.name));
-                }
-                Err(err) => {
-                    let action = err.classify(
-                        self.config.routing.default_cooldown_secs,
-                        self.config.routing.rate_limit_cooldown_secs,
+            for (api_key_opt, key_alias) in &keys_to_try {
+                if self.state.is_key_cooling_down(&candidate.name, key_alias) {
+                    debug!(
+                        "[router] Key '{}' for entry '{}' is currently cooling down. Trying next key.",
+                        key_alias, candidate.name
                     );
+                    continue;
+                }
 
-                    match action {
-                        ErrorAction::Failover {
-                            cooldown_secs,
-                            is_quota,
-                            event_kind,
-                            detail,
-                        } => {
-                            warn!(
-                                "[router] Entry '{}' failed ({}) -> failing over (cooling down for {}s)",
-                                candidate.name, detail, cooldown_secs
-                            );
+                all_keys_rate_limited = false;
 
-                            self.state.record_failure(
-                                &candidate.name,
-                                None,
-                                &detail,
+                info!(
+                    "Routing turn to entry '{}' (protocol: {}, model: {}, key: {})",
+                    candidate.name, candidate.protocol, candidate.model, key_alias
+                );
+
+                let res = adapter
+                    .complete(
+                        &self.client,
+                        &candidate,
+                        api_key_opt.as_deref(),
+                        session,
+                        tools,
+                    )
+                    .await;
+
+                let now = Utc::now().timestamp() as u64;
+
+                match res {
+                    Ok(response) => {
+                        self.state.record_success(&candidate.name);
+                        self.state.record_key_success(&candidate.name, key_alias);
+                        let _ = save_router_state(&self.state, None);
+
+                        let in_tokens = response.input_tokens.unwrap_or(0) as u64;
+                        let out_tokens = response.output_tokens.unwrap_or(0) as u64;
+
+                        self.ledger.record(
+                            &candidate.name,
+                            &candidate.model,
+                            key_alias,
+                            in_tokens,
+                            out_tokens,
+                            "success",
+                            "agent_step",
+                        );
+                        let _ = self.ledger.save(None);
+
+                        session.provider_events.push(ProviderEvent {
+                            timestamp: Utc::now().to_rfc3339(),
+                            entry_name: candidate.name.clone(),
+                            model: candidate.model.clone(),
+                            event_kind: "selected".to_string(),
+                            detail: format!(
+                                "Success (key: {}, in_tokens: {:?}, out_tokens: {:?})",
+                                key_alias, response.input_tokens, response.output_tokens
+                            ),
+                        });
+
+                        return Ok((response, candidate.name));
+                    }
+                    Err(err) => {
+                        let action = err.classify(
+                            self.config.routing.default_cooldown_secs,
+                            self.config.routing.rate_limit_cooldown_secs,
+                        );
+
+                        match action {
+                            ErrorAction::Failover {
                                 cooldown_secs,
-                                now,
-                            );
-                            let _ = save_router_state(&self.state, None);
-
-                            session.provider_events.push(ProviderEvent {
-                                timestamp: Utc::now().to_rfc3339(),
-                                entry_name: candidate.name.clone(),
-                                model: candidate.model.clone(),
+                                is_quota: _,
                                 event_kind,
                                 detail,
-                            });
+                            } => {
+                                warn!(
+                                    "[router] Entry '{}' with key '{}' hit failover error ({}) -> cooling down key for {}s",
+                                    candidate.name, key_alias, detail, cooldown_secs
+                                );
 
-                            // Continue loop to failover to next candidate!
-                        }
-                        ErrorAction::FatalClientError { detail } => {
-                            warn!(
-                                "[router] Entry '{}' returned bad request error: {}",
-                                candidate.name, detail
-                            );
-                            return Err(anyhow!("Client request error (HTTP 400): {}", detail));
+                                self.state.record_key_failure(
+                                    &candidate.name,
+                                    key_alias,
+                                    cooldown_secs,
+                                    &detail,
+                                    None,
+                                );
+                                let _ = save_router_state(&self.state, None);
+
+                                self.ledger.record(
+                                    &candidate.name,
+                                    &candidate.model,
+                                    key_alias,
+                                    0,
+                                    0,
+                                    "rate_limit_429",
+                                    "agent_step",
+                                );
+                                let _ = self.ledger.save(None);
+
+                                session.provider_events.push(ProviderEvent {
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    entry_name: candidate.name.clone(),
+                                    model: candidate.model.clone(),
+                                    event_kind,
+                                    detail: format!("Key '{}' failed: {}", key_alias, detail),
+                                });
+
+                                // Rotate to next key for this candidate!
+                                continue;
+                            }
+                            ErrorAction::FatalClientError { detail } => {
+                                warn!(
+                                    "[router] Entry '{}' returned bad request error: {}",
+                                    candidate.name, detail
+                                );
+                                self.ledger.record(
+                                    &candidate.name,
+                                    &candidate.model,
+                                    key_alias,
+                                    0,
+                                    0,
+                                    "client_error_400",
+                                    "agent_step",
+                                );
+                                let _ = self.ledger.save(None);
+                                return Err(anyhow!("Provider rejected request: {}", detail));
+                            }
                         }
                     }
                 }
             }
-        }
+
+            if all_keys_rate_limited {
+                warn!(
+                    "[router] All keys for entry '{}' are currently cooling down. Failing over to next pool entry.",
+                    candidate.name
+                );
+            }
+
+            let now = Utc::now().timestamp() as u64;
+            self.state.record_failure(
+                &candidate.name,
+                None,
+                "All keys exhausted or rate limited",
+                self.config.routing.rate_limit_cooldown_secs,
+                now,
+            );
+            let _ = save_router_state(&self.state, None);        }
     }
 }

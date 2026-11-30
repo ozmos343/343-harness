@@ -7,6 +7,8 @@ use tracing::{debug, info};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RouterState {
     pub entries: HashMap<String, EntryHealth>,
+    #[serde(default)]
+    pub keys: HashMap<String, EntryHealth>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -16,6 +18,7 @@ pub struct EntryHealth {
     pub last_error: Option<String>,
     pub last_status: Option<u16>,
 }
+
 
 pub fn default_state_path() -> PathBuf {
     if let Some(appdata) = dirs::config_dir() {
@@ -56,6 +59,48 @@ pub fn save_router_state(state: &RouterState, path: Option<&Path>) -> Result<()>
 }
 
 impl RouterState {
+    pub fn is_key_cooling_down(&self, entry_name: &str, key_alias: &str) -> bool {
+        let key_id = format!("{}:{}", entry_name, key_alias);
+        if let Some(h) = self.keys.get(&key_id) {
+            let now = chrono::Utc::now().timestamp() as u64;
+            if let Some(until) = h.cooldown_until_unix {
+                return now < until;
+            }
+        }
+        false
+    }
+
+    pub fn record_key_failure(
+        &mut self,
+        entry_name: &str,
+        key_alias: &str,
+        cooldown_secs: u64,
+        error: &str,
+        status: Option<u16>,
+    ) {
+        let key_id = format!("{}:{}", entry_name, key_alias);
+        let h = self.keys.entry(key_id).or_default();
+        h.consecutive_failures += 1;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let effective_cooldown = cooldown_secs * (1 << (h.consecutive_failures.min(5) - 1));
+        h.cooldown_until_unix = Some(now + effective_cooldown);
+        h.last_error = Some(error.to_string());
+        h.last_status = status;
+        info!(
+            "[health] Key '{}' ({}) cooled down for {}s (failures: {})",
+            key_alias, entry_name, effective_cooldown, h.consecutive_failures
+        );
+    }
+
+    pub fn record_key_success(&mut self, entry_name: &str, key_alias: &str) {
+        let key_id = format!("{}:{}", entry_name, key_alias);
+        if let Some(h) = self.keys.get_mut(&key_id) {
+            h.consecutive_failures = 0;
+            h.cooldown_until_unix = None;
+            h.last_error = None;
+        }
+    }
+
     pub fn is_available(&self, entry_name: &str, now_unix: u64) -> bool {
         if let Some(health) = self.entries.get(entry_name) {
             if let Some(until) = health.cooldown_until_unix {

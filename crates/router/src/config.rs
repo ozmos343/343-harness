@@ -74,12 +74,27 @@ fn default_ollama_purpose() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyConfig {
+    pub key: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntry {
     pub name: String,
     pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama"
     pub base_url: String,
     #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_keys: Vec<String>,
+    #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_key_envs: Vec<String>,
+    #[serde(default)]
+    pub key_aliases: std::collections::HashMap<String, String>,
     pub model: String,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
@@ -87,6 +102,52 @@ pub struct PoolEntry {
     pub supports_tools: bool,
     #[serde(default = "default_priority")]
     pub priority: u32,
+}
+
+impl PoolEntry {
+    /// Return all candidate API keys configured for this entry (from literals and env vars)
+    pub fn resolved_keys(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+
+        // 1. Literal api_keys list
+        for (idx, k) in self.api_keys.iter().enumerate() {
+            if !k.is_empty() {
+                let alias = self.key_aliases.get(k)
+                    .or_else(|| self.key_aliases.get(&format!("key_{}", idx)))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}_key{}", self.name, idx + 1));
+                out.push((k.clone(), alias));
+            }
+        }
+
+        // 2. Single literal api_key
+        if let Some(ref k) = self.api_key {
+            if !k.is_empty() && !out.iter().any(|(existing, _)| existing == k) {
+                let alias = self.key_aliases.get(k).cloned().unwrap_or_else(|| format!("{}_key", self.name));
+                out.push((k.clone(), alias));
+            }
+        }
+
+        // 3. Multiple env vars
+        for var in &self.api_key_envs {
+            if let Ok(val) = std::env::var(var) {
+                if !val.is_empty() && !out.iter().any(|(existing, _)| existing == &val) {
+                    out.push((val, var.clone()));
+                }
+            }
+        }
+
+        // 4. Single env var
+        if let Some(ref var) = self.api_key_env {
+            if let Ok(val) = std::env::var(var) {
+                if !val.is_empty() && !out.iter().any(|(existing, _)| existing == &val) {
+                    out.push((val, var.clone()));
+                }
+            }
+        }
+
+        out
+    }
 }
 
 fn default_context_window() -> usize {
@@ -110,17 +171,17 @@ pub fn load_router_config(custom_path: Option<&Path>) -> Result<RouterConfig> {
     let path = match custom_path {
         Some(p) => p.to_path_buf(),
         None => {
-            let p = default_config_path();
-            if !p.exists() {
-                // If default does not exist, check local workspace providers.toml
-                let local = PathBuf::from("providers.toml");
-                if local.exists() {
-                    local
-                } else {
-                    return Ok(generate_sample_config());
-                }
+            let local_harness = PathBuf::from(".harness").join("providers.toml");
+            let local = PathBuf::from("providers.toml");
+            let default_p = default_config_path();
+            if local_harness.exists() {
+                local_harness
+            } else if local.exists() {
+                local
+            } else if default_p.exists() {
+                default_p
             } else {
-                p
+                return Ok(generate_sample_config());
             }
         }
     };
@@ -149,6 +210,10 @@ pub fn generate_sample_config() -> RouterConfig {
         pool: vec![
             PoolEntry {
                 name: "gemini-flash".to_string(),
+                api_key: None,
+                api_keys: Vec::new(),
+                api_key_envs: Vec::new(),
+                key_aliases: std::collections::HashMap::new(),
                 protocol: "gemini".to_string(),
                 base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
                 api_key_env: Some("GEMINI_API_KEY".to_string()),
@@ -159,6 +224,10 @@ pub fn generate_sample_config() -> RouterConfig {
             },
             PoolEntry {
                 name: "anthropic-claude".to_string(),
+                api_key: None,
+                api_keys: Vec::new(),
+                api_key_envs: Vec::new(),
+                key_aliases: std::collections::HashMap::new(),
                 protocol: "anthropic".to_string(),
                 base_url: "https://api.anthropic.com/v1".to_string(),
                 api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
@@ -169,6 +238,10 @@ pub fn generate_sample_config() -> RouterConfig {
             },
             PoolEntry {
                 name: "local-ollama-fallback".to_string(),
+                api_key: None,
+                api_keys: Vec::new(),
+                api_key_envs: Vec::new(),
+                key_aliases: std::collections::HashMap::new(),
                 protocol: "ollama".to_string(),
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
                 api_key_env: None,
