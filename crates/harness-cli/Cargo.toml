@@ -22,3 +22,4 @@ colored = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 clap = { workspace = true }
+axum = { workspace = true }

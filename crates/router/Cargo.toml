@@ -16,3 +16,4 @@ chrono = { workspace = true }
 tracing = { workspace = true }
 dirs = { workspace = true }
 async-trait = { workspace = true }
+rusqlite = { workspace = true }

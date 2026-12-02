@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,9 @@ pub struct RoutingConfig {
     pub compact_threshold_ratio: f32,
     #[serde(default = "default_keep_recent_messages")]
     pub keep_recent_messages: usize,
+    /// When true, probe local/Tailscale Ollama first (with liveness cache) before cloud cascade.
+    #[serde(default = "default_true")]
+    pub ollama_first: bool,
 }
 
 fn default_cooldown_secs() -> u64 {
@@ -44,6 +48,7 @@ impl Default for RoutingConfig {
             rate_limit_cooldown_secs: default_rate_limit_cooldown_secs(),
             compact_threshold_ratio: default_compact_threshold_ratio(),
             keep_recent_messages: default_keep_recent_messages(),
+            ollama_first: true,
         }
     }
 }
@@ -54,7 +59,8 @@ pub struct LocalClassifierConfig {
     pub enabled: bool,
     #[serde(default = "default_ollama_url")]
     pub base_url: String,
-    #[serde(default = "default_ollama_model")]
+    /// Empty string means dynamically negotiate from Ollama `/api/tags`.
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_ollama_purpose")]
     pub purpose: String, // "intent_routing" | "compaction_summarizer"
@@ -64,10 +70,7 @@ fn default_true() -> bool {
     true
 }
 fn default_ollama_url() -> String {
-    "http://127.0.0.1:11434".to_string()
-}
-fn default_ollama_model() -> String {
-    "phi4-mini:latest".to_string()
+    std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string())
 }
 fn default_ollama_purpose() -> String {
     "intent_routing".to_string()
@@ -83,7 +86,7 @@ pub struct KeyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolEntry {
     pub name: String,
-    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama"
+    pub protocol: String, // "openai" | "anthropic" | "gemini" | "ollama" | "cloudflare"
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
@@ -94,7 +97,16 @@ pub struct PoolEntry {
     #[serde(default)]
     pub api_key_envs: Vec<String>,
     #[serde(default)]
-    pub key_aliases: std::collections::HashMap<String, String>,
+    pub key_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+    /// Optional account ID (e.g., Cloudflare Workers AI `{account_id}` placeholder).
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub account_id_env: Option<String>,
+    /// Optional explicit model pin. Empty or `"auto"` triggers live `/models` negotiation.
+    #[serde(default)]
     pub model: String,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
@@ -105,14 +117,29 @@ pub struct PoolEntry {
 }
 
 impl PoolEntry {
-    /// Return all candidate API keys configured for this entry (from literals and env vars)
+    /// Resolve `base_url`, substituting `{account_id}` if configured (e.g. Cloudflare Workers AI).
+    pub fn resolved_base_url(&self) -> String {
+        if self.base_url.contains("{account_id}") {
+            let acct = self
+                .account_id
+                .clone()
+                .or_else(|| self.account_id_env.as_ref().and_then(|v| std::env::var(v).ok()))
+                .unwrap_or_default();
+            return self.base_url.replace("{account_id}", acct.trim());
+        }
+        self.base_url.clone()
+    }
+
+    /// Return all candidate API keys configured for this entry (from literals and env vars).
     pub fn resolved_keys(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
 
         // 1. Literal api_keys list
         for (idx, k) in self.api_keys.iter().enumerate() {
             if !k.is_empty() {
-                let alias = self.key_aliases.get(k)
+                let alias = self
+                    .key_aliases
+                    .get(k)
                     .or_else(|| self.key_aliases.get(&format!("key_{}", idx)))
                     .cloned()
                     .unwrap_or_else(|| format!("{}_key{}", self.name, idx + 1));
@@ -123,7 +150,11 @@ impl PoolEntry {
         // 2. Single literal api_key
         if let Some(ref k) = self.api_key {
             if !k.is_empty() && !out.iter().any(|(existing, _)| existing == k) {
-                let alias = self.key_aliases.get(k).cloned().unwrap_or_else(|| format!("{}_key", self.name));
+                let alias = self
+                    .key_aliases
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}_key", self.name));
                 out.push((k.clone(), alias));
             }
         }
@@ -147,6 +178,24 @@ impl PoolEntry {
         }
 
         out
+    }
+
+    /// Whether this entry has usable credentials (or is local Ollama).
+    pub fn is_configured(&self) -> bool {
+        if self.protocol == "ollama" {
+            return true;
+        }
+        if self.base_url.contains("{account_id}") {
+            let acct = self
+                .account_id
+                .clone()
+                .or_else(|| self.account_id_env.as_ref().and_then(|v| std::env::var(v).ok()))
+                .unwrap_or_default();
+            if acct.trim().is_empty() {
+                return false;
+            }
+        }
+        !self.resolved_keys().is_empty()
     }
 }
 
@@ -198,57 +247,84 @@ pub fn load_router_config(custom_path: Option<&Path>) -> Result<RouterConfig> {
     Ok(config)
 }
 
+/// Zero-hardcoded-model sample config: every entry negotiates its model live from the provider.
 pub fn generate_sample_config() -> RouterConfig {
     RouterConfig {
         routing: RoutingConfig::default(),
         local_classifier: Some(LocalClassifierConfig {
             enabled: true,
-            base_url: "http://127.0.0.1:11434".to_string(),
-            model: "phi4-mini:latest".to_string(),
+            base_url: default_ollama_url(),
+            model: String::new(),
             purpose: "intent_routing".to_string(),
         }),
         pool: vec![
             PoolEntry {
-                name: "gemini-flash".to_string(),
+                name: "local-ollama".to_string(),
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
-                key_aliases: std::collections::HashMap::new(),
+                key_aliases: HashMap::new(),
+                extra_headers: HashMap::new(),
+                account_id: None,
+                account_id_env: None,
+                protocol: "ollama".to_string(),
+                base_url: default_ollama_url(),
+                api_key_env: None,
+                model: String::new(),
+                context_window: 32768,
+                supports_tools: true,
+                priority: 5,
+            },
+            PoolEntry {
+                name: "gemini".to_string(),
+                api_key: None,
+                api_keys: Vec::new(),
+                api_key_envs: Vec::new(),
+                key_aliases: HashMap::new(),
+                extra_headers: HashMap::new(),
+                account_id: None,
+                account_id_env: None,
                 protocol: "gemini".to_string(),
                 base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
                 api_key_env: Some("GEMINI_API_KEY".to_string()),
-                model: "gemini-2.5-flash".to_string(),
-                context_window: 1000000,
+                model: String::new(),
+                context_window: 1_000_000,
                 supports_tools: true,
                 priority: 10,
             },
             PoolEntry {
-                name: "anthropic-claude".to_string(),
+                name: "openrouter".to_string(),
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
-                key_aliases: std::collections::HashMap::new(),
-                protocol: "anthropic".to_string(),
-                base_url: "https://api.anthropic.com/v1".to_string(),
-                api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-                model: "claude-3-5-sonnet-20241022".to_string(),
-                context_window: 200000,
+                key_aliases: HashMap::new(),
+                extra_headers: HashMap::new(),
+                account_id: None,
+                account_id_env: None,
+                protocol: "openai".to_string(),
+                base_url: "https://openrouter.ai/api/v1".to_string(),
+                api_key_env: Some("OPENROUTER_API_KEY".to_string()),
+                model: String::new(),
+                context_window: 131_072,
                 supports_tools: true,
                 priority: 20,
             },
             PoolEntry {
-                name: "local-ollama-fallback".to_string(),
+                name: "groq".to_string(),
                 api_key: None,
                 api_keys: Vec::new(),
                 api_key_envs: Vec::new(),
-                key_aliases: std::collections::HashMap::new(),
-                protocol: "ollama".to_string(),
-                base_url: "http://127.0.0.1:11434/v1".to_string(),
-                api_key_env: None,
-                model: "llama3.1:8b".to_string(),
-                context_window: 16000,
+                key_aliases: HashMap::new(),
+                extra_headers: HashMap::new(),
+                account_id: None,
+                account_id_env: None,
+                protocol: "openai".to_string(),
+                base_url: "https://api.groq.com/openai/v1".to_string(),
+                api_key_env: Some("GROQ_API_KEY".to_string()),
+                model: String::new(),
+                context_window: 131_072,
                 supports_tools: true,
-                priority: 90,
+                priority: 30,
             },
         ],
     }

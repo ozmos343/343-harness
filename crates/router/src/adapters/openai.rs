@@ -18,7 +18,8 @@ impl ProviderAdapter for OpenAIAdapter {
         session: &CanonicalSession,
         tools: &[ToolDefinition],
     ) -> Result<CompletionResponse, ProviderError> {
-        let base = entry.base_url.trim_end_matches('/');
+        let resolved = entry.resolved_base_url();
+        let base = resolved.trim_end_matches('/');
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
         } else if base.ends_with("/v1") {
@@ -114,6 +115,9 @@ impl ProviderAdapter for OpenAIAdapter {
         if let Some(key) = api_key {
             req = req.header("Authorization", format!("Bearer {}", key));
         }
+        for (h, v) in &entry.extra_headers {
+            req = req.header(h, v);
+        }
 
         debug!("Sending OpenAI request to {} (model: {})", url, entry.model);
 
@@ -172,11 +176,15 @@ impl ProviderAdapter for OpenAIAdapter {
             ProviderError::Other("No message in choice".to_string())
         })?;
 
-        let content = message
+        let raw_content = message
             .get("content")
             .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let raw_thought = message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(|c| c.as_str());
+        let (content, _thought) = super::ollama::extract_thinking(raw_content, raw_thought);
 
         let mut tool_calls = Vec::new();
         if let Some(calls_arr) = message.get("tool_calls").and_then(|tc| tc.as_array()) {

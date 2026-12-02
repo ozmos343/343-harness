@@ -1,0 +1,286 @@
+use super::{CompletionResponse, ProviderAdapter, ToolDefinition};
+use crate::config::PoolEntry;
+use crate::error::ProviderError;
+use crate::negotiator::normalize_ollama_base;
+use agy_session::models::{CanonicalSession, Role, ToolCall};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tracing::debug;
+
+/// Native Ollama adapter ported from `tcpbot/classes/CloudInference.rb#chat_ollama`:
+/// - 3s connect timeout, 120s read timeout
+/// - Primary `/api/chat` with automatic fallback to `/api/generate`
+/// - `<think>...</think>` stripping (`extract_thinking`)
+pub struct OllamaAdapter;
+
+#[async_trait]
+impl ProviderAdapter for OllamaAdapter {
+    async fn complete(
+        &self,
+        _client: &reqwest::Client,
+        entry: &PoolEntry,
+        _api_key: Option<&str>,
+        session: &CanonicalSession,
+        tools: &[ToolDefinition],
+    ) -> Result<CompletionResponse, ProviderError> {
+        let mut req_messages = Vec::new();
+        if !session.system_prompt.is_empty() {
+            req_messages.push(json!({
+                "role": "system",
+                "content": session.system_prompt
+            }));
+        }
+        for msg in &session.messages {
+            let role_str = match msg.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            req_messages.push(json!({
+                "role": role_str,
+                "content": msg.content
+            }));
+        }
+
+        let tools_json: Option<Vec<Value>> = if entry.supports_tools && !tools.is_empty() {
+            Some(
+                tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters
+                            }
+                        })
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        chat_ollama_raw(
+            &entry.base_url,
+            &entry.model,
+            &req_messages,
+            tools_json.as_deref(),
+            None,
+            None,
+        )
+        .await
+    }
+}
+
+/// Low-level Ollama chat call with `/api/chat` -> `/api/generate` fallback.
+pub async fn chat_ollama_raw(
+    base_url: &str,
+    model: &str,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+) -> Result<CompletionResponse, ProviderError> {
+    let base = normalize_ollama_base(base_url);
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_default();
+
+    let mut options = json!({
+        "temperature": temperature.unwrap_or(0.7),
+    });
+    if let Some(mt) = max_tokens {
+        options["num_predict"] = json!(mt);
+    }
+
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+        "options": options
+    });
+    if let Some(t) = tools {
+        if !t.is_empty() {
+            payload["tools"] = json!(t);
+        }
+    }
+
+    let chat_url = format!("{}/api/chat", base);
+    debug!("Sending Ollama /api/chat request to {} (model: {})", chat_url, model);
+
+    let res = client
+        .post(&chat_url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| ProviderError::Network {
+            message: format!("Ollama connection error: {}", e),
+        })?;
+
+    if res.status().is_success() {
+        if let Ok(data) = res.json::<Value>().await {
+            let raw_content = data
+                .pointer("/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let raw_thought = data
+                .pointer("/message/thinking")
+                .or_else(|| data.pointer("/message/reasoning"))
+                .and_then(|v| v.as_str());
+
+            let (clean_content, _thought) = extract_thinking(raw_content, raw_thought);
+            let tool_calls = parse_ollama_tool_calls(data.pointer("/message/tool_calls"));
+
+            let in_tok = data
+                .get("prompt_eval_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let out_tok = data
+                .get("eval_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+
+            if !clean_content.is_empty() || !tool_calls.is_empty() {
+                return Ok(CompletionResponse {
+                    content: clean_content,
+                    tool_calls,
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                });
+            }
+        }
+    }
+
+    // Fallback to /api/generate (matches tcpbot CloudInference#chat_ollama)
+    let gen_url = format!("{}/api/generate", base);
+    let system_prompt = messages
+        .iter()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()));
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .unwrap_or("");
+
+    let mut gen_payload = json!({
+        "model": model,
+        "prompt": last_user,
+        "stream": false,
+        "options": options
+    });
+    if let Some(sys) = system_prompt {
+        gen_payload["system"] = json!(sys);
+    }
+
+    debug!("Falling back to Ollama /api/generate at {}", gen_url);
+    let gen_res = client
+        .post(&gen_url)
+        .json(&gen_payload)
+        .send()
+        .await
+        .map_err(|e| ProviderError::Network {
+            message: format!("Ollama /api/generate error: {}", e),
+        })?;
+
+    if !gen_res.status().is_success() {
+        let code = gen_res.status().as_u16();
+        let body = gen_res.text().await.unwrap_or_default();
+        return Err(ProviderError::ServerFault {
+            status: code,
+            message: body,
+        });
+    }
+
+    let gen_data: Value = gen_res
+        .json()
+        .await
+        .map_err(|e| ProviderError::Other(format!("Invalid Ollama JSON: {}", e)))?;
+
+    let raw_content = gen_data
+        .get("response")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw_thought = gen_data
+        .get("thinking")
+        .or_else(|| gen_data.get("reasoning"))
+        .and_then(|v| v.as_str());
+    let (clean_content, _thought) = extract_thinking(raw_content, raw_thought);
+
+    let in_tok = gen_data
+        .get("prompt_eval_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let out_tok = gen_data
+        .get("eval_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+
+    Ok(CompletionResponse {
+        content: clean_content,
+        tool_calls: Vec::new(),
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+    })
+}
+
+fn parse_ollama_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for (idx, tc) in arr.iter().enumerate() {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = tc
+                .pointer("/function/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !name.is_empty() {
+                out.push(ToolCall {
+                    id: format!("ollama_call_{}", idx),
+                    name,
+                    arguments_json: args,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Strips `<think>...</think>` blocks (and unclosed trailing `<think>...`) from model output.
+/// Ported from `tcpbot/classes/CloudInference.rb#extract_thinking`.
+pub fn extract_thinking(content: &str, explicit_reasoning: Option<&str>) -> (String, Option<String>) {
+    let mut clean = content.to_string();
+    let mut thought = explicit_reasoning
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    while let Some(start) = clean.find("<think>") {
+        if let Some(rel_end) = clean[start..].find("</think>") {
+            let end = start + rel_end;
+            let inner = clean[start + "<think>".len()..end].trim();
+            if thought.is_none() && !inner.is_empty() {
+                thought = Some(inner.to_string());
+            }
+            clean.replace_range(start..end + "</think>".len(), "");
+        } else {
+            let inner = clean[start + "<think>".len()..].trim();
+            if thought.is_none() && !inner.is_empty() {
+                thought = Some(inner.to_string());
+            }
+            clean.truncate(start);
+            break;
+        }
+    }
+
+    (clean.trim().to_string(), thought)
+}

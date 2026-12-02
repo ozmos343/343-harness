@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod anthropic;
 pub mod gemini;
+pub mod ollama;
 pub mod openai;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

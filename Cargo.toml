@@ -25,3 +25,5 @@ dirs = "5.0"
 colored = "2.1"
 async-trait = "0.1"
 clap = { version = "4.5", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = "0.8"

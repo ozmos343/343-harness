@@ -16,6 +16,7 @@ use ui::{print_banner, print_pool_status, print_ledger_summary};
 use uuid::Uuid;
 
 mod loop_runner;
+mod server;
 mod ui;
 
 #[derive(Parser, Debug)]
@@ -63,6 +64,15 @@ enum Commands {
         #[arg(short, long)]
         workspace: Option<PathBuf>,
     },
+    /// Run as an OpenAI-compatible HTTP inference service daemon
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short, long)]
+        port: Option<u16>,
+        #[arg(short, long)]
+        token: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -108,6 +118,15 @@ async fn main() -> anyhow::Result<()> {
             let ledger_path = router::ledger::default_ledger_path(Some(&ws));
             let ledger = router::ledger::Ledger::load(Some(&ledger_path));
             print_ledger_summary(&ledger);
+        }
+
+        Commands::Serve { host, port, token } => {
+            let resolved_port = port
+                .or_else(|| std::env::var("HARNESS_PORT").ok().and_then(|v| v.parse().ok()))
+                .unwrap_or(8085);
+            let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
+            let router = PoolRouter::new(router_config);
+            server::run_server(router, &host, resolved_port, resolved_token).await?;
         }
 
         Commands::Resume {

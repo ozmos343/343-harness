@@ -1,4 +1,5 @@
 pub mod ledger;
+pub mod negotiator;
 pub mod adapters;
 pub mod compactor;
 pub mod config;

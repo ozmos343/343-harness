@@ -1,29 +1,45 @@
 use crate::adapters::anthropic::AnthropicAdapter;
 use crate::adapters::gemini::GeminiAdapter;
+use crate::adapters::ollama::OllamaAdapter;
 use crate::adapters::openai::OpenAIAdapter;
 use crate::adapters::{CompletionResponse, ProviderAdapter, ToolDefinition};
 use crate::compactor::compact_session_if_needed;
 use crate::config::{PoolEntry, RouterConfig};
-use crate::error::{ErrorAction, ProviderError};
+use crate::error::ErrorAction;
 use crate::health::{load_router_state, save_router_state, RouterState};
+use crate::ledger::{estimate_tokens, Ledger};
+use crate::negotiator::{ModelNegotiator, NegotiatedModel, OllamaLiveness};
 use crate::ollama::OllamaRouter;
-use agy_session::models::{CanonicalSession, ProviderEvent};
+use agy_session::models::{CanonicalMessage, CanonicalSession, PlanState, ProviderEvent, SessionSource};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use reqwest::Client;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::ledger::Ledger;
+/// Result of a stateless HTTP chat completion request routed through the pool.
+#[derive(Debug, Clone)]
+pub struct RoutedCompletion {
+    pub response: CompletionResponse,
+    pub provider_entry: String,
+    pub model: String,
+    pub key_alias: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
 
 pub struct PoolRouter {
     pub config: RouterConfig,
     pub state: RouterState,
     pub ledger: Ledger,
+    pub negotiator: ModelNegotiator,
     client: Client,
     openai_adapter: Arc<OpenAIAdapter>,
     anthropic_adapter: Arc<AnthropicAdapter>,
     gemini_adapter: Arc<GeminiAdapter>,
+    ollama_adapter: Arc<OllamaAdapter>,
     pub ollama: Option<OllamaRouter>,
     pub pinned_entry: Option<String>,
 }
@@ -31,43 +47,76 @@ pub struct PoolRouter {
 impl PoolRouter {
     pub fn new(config: RouterConfig) -> Self {
         let state = load_router_state(None);
+        let ledger = Ledger::load(None);
         let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(8))
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap_or_default();
 
-        let ollama = config
-            .local_classifier
-            .clone()
-            .map(OllamaRouter::new);
-
-        let ledger = Ledger::load(None);
+        let ollama = config.local_classifier.clone().map(OllamaRouter::new);
 
         Self {
             config,
             state,
             ledger,
+            negotiator: ModelNegotiator::new(),
             client,
             openai_adapter: Arc::new(OpenAIAdapter),
             anthropic_adapter: Arc::new(AnthropicAdapter),
             gemini_adapter: Arc::new(GeminiAdapter),
+            ollama_adapter: Arc::new(OllamaAdapter),
             ollama,
             pinned_entry: None,
         }
+    }
+
+    /// Probe Ollama liveness using the cached negotiator probe.
+    pub async fn ollama_liveness(&mut self) -> Option<OllamaLiveness> {
+        let ollama_url = self
+            .config
+            .pool
+            .iter()
+            .find(|e| e.protocol == "ollama")
+            .map(|e| e.base_url.clone())
+            .or_else(|| self.config.local_classifier.as_ref().map(|c| c.base_url.clone()))?;
+        Some(self.negotiator.check_ollama_liveness(&ollama_url).await)
+    }
+
+    /// List all negotiated models across reachable configured providers.
+    pub async fn list_models(&mut self) -> Vec<NegotiatedModel> {
+        let pool = self.config.pool.clone();
+        self.negotiator.list_all_models(&self.client, &pool).await
+    }
+
+    /// Return `(provider_name, is_configured)` pairs for quota status reporting.
+    pub fn provider_readiness(&self) -> Vec<(String, bool)> {
+        self.config
+            .pool
+            .iter()
+            .map(|e| (e.name.clone(), e.is_configured()))
+            .collect()
     }
 
     pub fn select_candidate(
         &self,
         force_entry: Option<&str>,
         requires_tools: bool,
+        tried: &HashSet<String>,
+        ollama_up: Option<bool>,
     ) -> Result<&PoolEntry> {
         let now = Utc::now().timestamp() as u64;
 
         if let Some(target) = force_entry.or(self.pinned_entry.as_deref()) {
-            if let Some(entry) = self.config.pool.iter().find(|e| e.name == target) {
-                return Ok(entry);
+            if !tried.contains(target) {
+                if let Some(entry) = self.config.pool.iter().find(|e| e.name == target) {
+                    return Ok(entry);
+                }
+                return Err(anyhow!(
+                    "Requested provider entry '{}' not found in pool",
+                    target
+                ));
             }
-            return Err(anyhow!("Requested provider entry '{}' not found in pool", target));
         }
 
         let mut available: Vec<&PoolEntry> = self
@@ -75,43 +124,155 @@ impl PoolRouter {
             .pool
             .iter()
             .filter(|entry| {
+                if tried.contains(&entry.name) {
+                    return false;
+                }
                 if requires_tools && !entry.supports_tools {
                     return false;
                 }
-                // Check if API key is required and present
-                if let Some(ref env_var) = entry.api_key_env {
-                    if std::env::var(env_var).unwrap_or_default().trim().is_empty() {
+                if entry.protocol == "ollama" {
+                    if ollama_up == Some(false) {
                         return false;
                     }
+                } else if !entry.is_configured() {
+                    return false;
                 }
-                // Check cooldown
+                // Check router cooldown AND SQLite ledger quota/pause state
                 self.state.is_available(&entry.name, now)
+                    && self.ledger.available_for_rotation(&entry.name)
             })
             .collect();
 
         if available.is_empty() {
             return Err(anyhow!(
-                "All provider entries are exhausted, in cooldown, or missing API keys"
+                "All provider entries are exhausted, in cooldown, paused, or missing API keys"
             ));
         }
 
-        // Sort by priority ascending (10 before 20)
-        available.sort_by_key(|e| e.priority);
+        // Sort: if ollama_first and Ollama is confirmed up, prioritize Ollama entries first;
+        // otherwise sort strictly by configured priority ascending.
+        available.sort_by_key(|e| {
+            let ollama_boost = if self.config.routing.ollama_first
+                && ollama_up == Some(true)
+                && e.protocol == "ollama"
+            {
+                0u32
+            } else {
+                1u32
+            };
+            (ollama_boost, e.priority)
+        });
+
         Ok(available[0])
     }
 
+    /// Execute an agentic session turn (used by CLI interactive mode).
     pub async fn complete(
         &mut self,
         session: &mut CanonicalSession,
         tools: &[ToolDefinition],
         force_entry: Option<&str>,
     ) -> Result<(CompletionResponse, String)> {
-        let mut tried_entries = std::collections::HashSet::new();
+        let routed = self
+            .complete_with_meta(session, tools, force_entry, None, "cli", "local")
+            .await?;
+        Ok((routed.response, routed.provider_entry))
+    }
+
+    /// Stateless OpenAI-compatible chat completion for `harness serve`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chat_completion(
+        &mut self,
+        messages: Vec<CanonicalMessage>,
+        system_prompt: String,
+        requested_model: Option<&str>,
+        tools: &[ToolDefinition],
+        client_name: &str,
+        user_name: &str,
+    ) -> Result<RoutedCompletion> {
+        let mut session = CanonicalSession {
+            session_id: format!("http_{}", Utc::now().timestamp_millis()),
+            source: SessionSource::Native,
+            workspace_root: PathBuf::from("."),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            system_prompt,
+            active_skills: Vec::new(),
+            plan_state: PlanState::default(),
+            messages,
+            provider_events: Vec::new(),
+        };
+
+        // If caller explicitly passed a provider/model or a known model ID, try matching provider first
+        let mut force_entry: Option<String> = None;
+        let mut model_override: Option<String> = None;
+
+        if let Some(req_m) = requested_model {
+            let trimmed = req_m.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                // Check if caller named a pool entry directly (e.g. "openrouter" or "openrouter/model")
+                if self.config.pool.iter().any(|e| e.name == trimmed) {
+                    force_entry = Some(trimmed.to_string());
+                } else {
+                    model_override = Some(trimmed.to_string());
+                    // Check if any cached negotiated model matches this ID
+                    let all_models = self.list_models().await;
+                    if let Some(found) = all_models.iter().find(|m| m.id == trimmed) {
+                        force_entry = Some(found.provider.clone());
+                    }
+                }
+            }
+        }
+
+        self.complete_with_meta(
+            &mut session,
+            tools,
+            force_entry.as_deref(),
+            model_override.as_deref(),
+            client_name,
+            user_name,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_with_meta(
+        &mut self,
+        session: &mut CanonicalSession,
+        tools: &[ToolDefinition],
+        force_entry: Option<&str>,
+        model_override: Option<&str>,
+        client_name: &str,
+        user_name: &str,
+    ) -> Result<RoutedCompletion> {
+        let mut tried_entries = HashSet::new();
+
+        // Check Ollama liveness once per request (cached 30s-60s)
+        let ollama_up = if self.config.pool.iter().any(|e| e.protocol == "ollama") {
+            self.ollama_liveness().await.map(|l| l.up)
+        } else {
+            None
+        };
+
+        // Estimate input tokens upfront for fallback accounting
+        let est_input_text: String = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let est_in_tokens = estimate_tokens(&session.system_prompt) + estimate_tokens(&est_input_text);
 
         loop {
-            let candidate = match self.select_candidate(
-                if tried_entries.is_empty() { force_entry } else { None },
+            let mut candidate = match self.select_candidate(
+                if tried_entries.is_empty() {
+                    force_entry
+                } else {
+                    None
+                },
                 !tools.is_empty(),
+                &tried_entries,
+                ollama_up,
             ) {
                 Ok(c) => c.clone(),
                 Err(e) => {
@@ -122,14 +283,32 @@ impl PoolRouter {
                 }
             };
 
-            if tried_entries.contains(&candidate.name) {
-                return Err(anyhow!(
-                    "All eligible pool candidates were exhausted in this turn."
-                ));
-            }
             tried_entries.insert(candidate.name.clone());
 
-            // 1. Check & compact session if needed for this candidate's context window
+            // 1. Resolve model dynamically if not explicitly pinned
+            if let Some(m_ov) = model_override {
+                if tried_entries.len() == 1 {
+                    candidate.model = m_ov.to_string();
+                }
+            }
+            if candidate.model.trim().is_empty() || candidate.model.eq_ignore_ascii_case("auto") {
+                match self
+                    .negotiator
+                    .resolve_model_for_entry(&self.client, &candidate, !tools.is_empty())
+                    .await
+                {
+                    Some(resolved) => candidate.model = resolved,
+                    None => {
+                        warn!(
+                            "[router] Could not negotiate any eligible model for '{}'; skipping.",
+                            candidate.name
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Check & compact session if needed for this candidate's context window
             compact_session_if_needed(
                 session,
                 candidate.context_window,
@@ -140,7 +319,7 @@ impl PoolRouter {
 
             let keys = candidate.resolved_keys();
             let keys_to_try: Vec<(Option<String>, String)> = if keys.is_empty() {
-                vec![(None, "none".to_string())]
+                vec![(None, "local".to_string())]
             } else {
                 keys.into_iter().map(|(k, a)| (Some(k), a)).collect()
             };
@@ -148,7 +327,8 @@ impl PoolRouter {
             let adapter: Arc<dyn ProviderAdapter> = match candidate.protocol.as_str() {
                 "anthropic" => self.anthropic_adapter.clone(),
                 "gemini" => self.gemini_adapter.clone(),
-                _ => self.openai_adapter.clone(), // openai, groq, mistral, openrouter, ollama
+                "ollama" => self.ollama_adapter.clone(),
+                _ => self.openai_adapter.clone(), // openai, groq, mistral, openrouter, cloudflare, cerebras, cohere, nvidia
             };
 
             let mut all_keys_rate_limited = true;
@@ -179,27 +359,39 @@ impl PoolRouter {
                     )
                     .await;
 
-                let now = Utc::now().timestamp() as u64;
-
                 match res {
                     Ok(response) => {
                         self.state.record_success(&candidate.name);
                         self.state.record_key_success(&candidate.name, key_alias);
                         let _ = save_router_state(&self.state, None);
 
-                        let in_tokens = response.input_tokens.unwrap_or(0) as u64;
-                        let out_tokens = response.output_tokens.unwrap_or(0) as u64;
+                        let in_tokens = response
+                            .input_tokens
+                            .map(|v| v as u64)
+                            .unwrap_or(est_in_tokens);
+                        let out_tokens = response
+                            .output_tokens
+                            .map(|v| v as u64)
+                            .unwrap_or_else(|| estimate_tokens(&response.content));
 
-                        self.ledger.record(
+                        let cost_override = if candidate.protocol == "ollama" {
+                            Some(0.0)
+                        } else {
+                            None
+                        };
+
+                        self.ledger.record_full(
+                            client_name,
+                            user_name,
                             &candidate.name,
                             &candidate.model,
                             key_alias,
                             in_tokens,
                             out_tokens,
+                            cost_override,
                             "success",
-                            "agent_step",
+                            if client_name == "cli" { "agent_step" } else { "http_chat" },
                         );
-                        let _ = self.ledger.save(None);
 
                         session.provider_events.push(ProviderEvent {
                             timestamp: Utc::now().to_rfc3339(),
@@ -207,12 +399,19 @@ impl PoolRouter {
                             model: candidate.model.clone(),
                             event_kind: "selected".to_string(),
                             detail: format!(
-                                "Success (key: {}, in_tokens: {:?}, out_tokens: {:?})",
-                                key_alias, response.input_tokens, response.output_tokens
+                                "Success (key: {}, in_tokens: {}, out_tokens: {})",
+                                key_alias, in_tokens, out_tokens
                             ),
                         });
 
-                        return Ok((response, candidate.name));
+                        return Ok(RoutedCompletion {
+                            response,
+                            provider_entry: candidate.name,
+                            model: candidate.model,
+                            key_alias: key_alias.clone(),
+                            prompt_tokens: in_tokens,
+                            completion_tokens: out_tokens,
+                        });
                     }
                     Err(err) => {
                         let action = err.classify(
@@ -223,7 +422,7 @@ impl PoolRouter {
                         match action {
                             ErrorAction::Failover {
                                 cooldown_secs,
-                                is_quota: _,
+                                is_quota,
                                 event_kind,
                                 detail,
                             } => {
@@ -241,16 +440,24 @@ impl PoolRouter {
                                 );
                                 let _ = save_router_state(&self.state, None);
 
-                                self.ledger.record(
+                                let status_str = if is_quota {
+                                    "rate_limit_429"
+                                } else {
+                                    "error_failover"
+                                };
+
+                                self.ledger.record_full(
+                                    client_name,
+                                    user_name,
                                     &candidate.name,
                                     &candidate.model,
                                     key_alias,
                                     0,
                                     0,
-                                    "rate_limit_429",
-                                    "agent_step",
+                                    Some(0.0),
+                                    status_str,
+                                    if client_name == "cli" { "agent_step" } else { "http_chat" },
                                 );
-                                let _ = self.ledger.save(None);
 
                                 session.provider_events.push(ProviderEvent {
                                     timestamp: Utc::now().to_rfc3339(),
@@ -268,16 +475,18 @@ impl PoolRouter {
                                     "[router] Entry '{}' returned bad request error: {}",
                                     candidate.name, detail
                                 );
-                                self.ledger.record(
+                                self.ledger.record_full(
+                                    client_name,
+                                    user_name,
                                     &candidate.name,
                                     &candidate.model,
                                     key_alias,
                                     0,
                                     0,
+                                    Some(0.0),
                                     "client_error_400",
-                                    "agent_step",
+                                    if client_name == "cli" { "agent_step" } else { "http_chat" },
                                 );
-                                let _ = self.ledger.save(None);
                                 return Err(anyhow!("Provider rejected request: {}", detail));
                             }
                         }
@@ -293,13 +502,17 @@ impl PoolRouter {
             }
 
             let now = Utc::now().timestamp() as u64;
+            let cd = self.config.routing.rate_limit_cooldown_secs;
             self.state.record_failure(
                 &candidate.name,
                 None,
                 "All keys exhausted or rate limited",
-                self.config.routing.rate_limit_cooldown_secs,
+                cd,
                 now,
             );
-            let _ = save_router_state(&self.state, None);        }
+            let _ = save_router_state(&self.state, None);
+            self.ledger
+                .trigger_cooldown(&candidate.name, cd, "All keys exhausted or failed");
+        }
     }
 }
