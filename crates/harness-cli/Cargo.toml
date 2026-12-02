@@ -23,3 +23,5 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 clap = { workspace = true }
 axum = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

@@ -15,8 +15,10 @@ use tools::registry::ToolRegistry;
 use ui::{print_banner, print_pool_status, print_ledger_summary};
 use uuid::Uuid;
 
+mod engine;
 mod loop_runner;
 mod server;
+mod tui;
 mod ui;
 
 #[derive(Parser, Debug)]
@@ -73,6 +75,17 @@ enum Commands {
         #[arg(short, long)]
         token: Option<String>,
     },
+    /// Launch interactive full-screen TUI coding partner (ratatui)
+    Tui {
+        /// Optional session ID to resume or import from Antigravity
+        session_id: Option<String>,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(short, long)]
+        provider: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -127,6 +140,54 @@ async fn main() -> anyhow::Result<()> {
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
             let router = PoolRouter::new(router_config);
             server::run_server(router, &host, resolved_port, resolved_token).await?;
+        }
+
+        Commands::Tui {
+            session_id,
+            workspace,
+            provider,
+            yes,
+        } => {
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let session = if let Some(sid) = session_id {
+                match load_session(&ws, &sid) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let imported = import_agy_session(&sid, &ws)?;
+                        let _ = save_session(&imported);
+                        imported
+                    }
+                }
+            } else {
+                let (system_prompt, active_skills) = load_system_rules(&ws);
+                CanonicalSession {
+                    session_id: format!("sess_{}", Uuid::new_v4()),
+                    source: SessionSource::Native,
+                    workspace_root: ws.clone(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                    system_prompt,
+                    active_skills,
+                    plan_state: PlanState::default(),
+                    messages: Vec::new(),
+                    provider_events: Vec::new(),
+                }
+            };
+
+            let policy = if yes {
+                PermissionPolicy::Auto
+            } else {
+                PermissionPolicy::Ask
+            };
+            let mut registry = ToolRegistry::new(policy);
+            registry.load_mcp_servers(&ws).await;
+
+            let mut router = PoolRouter::new(router_config);
+            if let Some(p) = provider {
+                router.pinned_entry = Some(p);
+            }
+
+            tui::run_tui(session, router, registry).await?;
         }
 
         Commands::Resume {

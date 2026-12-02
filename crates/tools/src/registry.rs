@@ -1,9 +1,9 @@
 use crate::builtin::{
     GlobSearchTool, GrepSearchTool, ListDirTool, PatchFileTool, ReadFileTool, RunShellTool,
-    WriteFileTool,
+    UpdateFocusTool, UpdateStepsTool, WriteFileTool,
 };
-use crate::definition::{Tool, ToolExecutionResult, ToolParamSchema};
-use crate::gate::{PermissionGate, PermissionPolicy};
+use crate::definition::{Tool, ToolExecutionResult};
+use crate::gate::{ApprovalRequirement, PermissionGate, PermissionPolicy};
 use crate::mcp::{discover_mcp_configs, McpProcessClient, McpToolWrapper};
 use router::adapters::ToolDefinition;
 use serde_json::Value;
@@ -36,6 +36,8 @@ impl ToolRegistry {
         self.register_tool(Arc::new(GlobSearchTool));
         self.register_tool(Arc::new(GrepSearchTool));
         self.register_tool(Arc::new(RunShellTool));
+        self.register_tool(Arc::new(UpdateStepsTool));
+        self.register_tool(Arc::new(UpdateFocusTool));
     }
 
     pub fn register_tool(&mut self, tool: Arc<dyn Tool>) {
@@ -83,6 +85,35 @@ impl ToolRegistry {
                 parameters: t.schema(),
             })
             .collect()
+    }
+
+    pub fn evaluate_permission(
+        &self,
+        name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> ApprovalRequirement {
+        self.gate.evaluate(name, args, workspace_root)
+    }
+
+    pub fn set_always_allow_session(&self) {
+        self.gate.set_always_allow_session();
+    }
+
+    /// Execute a tool directly after an event-driven frontend (CLI/TUI/Web UI) has approved it.
+    pub async fn execute_approved(
+        &self,
+        name: &str,
+        args: Value,
+        workspace_root: &Path,
+    ) -> ToolExecutionResult {
+        let tool = match self.tools.get(name) {
+            Some(t) => t.clone(),
+            None => {
+                return ToolExecutionResult::error(format!("Tool '{}' not found", name));
+            }
+        };
+        tool.execute(args, workspace_root).await
     }
 
     pub async fn execute(

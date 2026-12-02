@@ -12,9 +12,20 @@ pub enum PermissionPolicy {
     Deny, // Block shell and external writes
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalRequirement {
+    Allowed,
+    NeedsApproval {
+        summary: String,
+        diff_preview: Option<String>,
+    },
+    Denied(String),
+}
+
 pub struct PermissionGate {
     policy: PermissionPolicy,
     always_allowed_shell: Arc<AtomicBool>,
+    always_allowed_writes: Arc<AtomicBool>,
 }
 
 impl PermissionGate {
@@ -22,6 +33,68 @@ impl PermissionGate {
         Self {
             policy,
             always_allowed_shell: Arc::new(AtomicBool::new(false)),
+            always_allowed_writes: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn policy(&self) -> PermissionPolicy {
+        self.policy
+    }
+
+    pub fn set_always_allow_session(&self) {
+        self.always_allowed_shell.store(true, Ordering::Relaxed);
+        self.always_allowed_writes.store(true, Ordering::Relaxed);
+    }
+
+    /// Non-blocking approval evaluation for event-driven frontends (CLI, TUI, Web UI).
+    pub fn evaluate(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        workspace_root: &Path,
+    ) -> ApprovalRequirement {
+        if self.policy == PermissionPolicy::Auto {
+            return ApprovalRequirement::Allowed;
+        }
+
+        match tool_name {
+            "read_file" | "list_dir" | "glob_search" | "grep_search" | "update_steps"
+            | "update_focus" => ApprovalRequirement::Allowed,
+            "write_file" | "patch_file" => {
+                let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let path = Path::new(path_str);
+                let outside_ws = path.is_absolute() && !path.starts_with(workspace_root);
+                if outside_ws {
+                    if self.policy == PermissionPolicy::Deny {
+                        return ApprovalRequirement::Denied(format!(
+                            "Blocked write outside workspace: {}",
+                            path_str
+                        ));
+                    }
+                    if self.always_allowed_writes.load(Ordering::Relaxed) {
+                        return ApprovalRequirement::Allowed;
+                    }
+                    return ApprovalRequirement::NeedsApproval {
+                        summary: format!("{} (outside workspace): {}", tool_name, path_str),
+                        diff_preview: crate::diff::preview_tool_diff(tool_name, args, workspace_root),
+                    };
+                }
+                ApprovalRequirement::Allowed
+            }
+            "run_shell" => {
+                if self.policy == PermissionPolicy::Deny {
+                    return ApprovalRequirement::Denied("Shell execution disabled by policy".to_string());
+                }
+                if self.always_allowed_shell.load(Ordering::Relaxed) {
+                    return ApprovalRequirement::Allowed;
+                }
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                ApprovalRequirement::NeedsApproval {
+                    summary: format!("pwsh> {}", cmd),
+                    diff_preview: None,
+                }
+            }
+            _ => ApprovalRequirement::Allowed,
         }
     }
 

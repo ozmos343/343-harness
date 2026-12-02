@@ -1,13 +1,17 @@
-use crate::ui::{print_pool_status, print_ledger_summary};
-use agy_session::models::{CanonicalMessage, CanonicalSession, Role, ToolCall};
-use agy_session::storage::save_session;
+use crate::engine::{run_turn, AgentEvent, ApprovalDecision};
+use crate::ui::{print_ledger_summary, print_pool_status};
+use agy_session::discovery::list_agy_sessions;
+use agy_session::importer::import_agy_session;
+use agy_session::models::CanonicalSession;
+use agy_session::storage::{load_session, save_session};
 use colored::*;
 use router::compactor::compact_session_if_needed;
 use router::pool::PoolRouter;
-use tools::registry::ToolRegistry;
-use chrono::Utc;
 use std::io::{self, Write};
-use tracing::{info, warn};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tools::registry::ToolRegistry;
 
 pub async fn run_interactive_loop(
     mut session: CanonicalSession,
@@ -19,7 +23,9 @@ pub async fn run_interactive_loop(
     println!("{} {}", "Workspace:".bold(), session.workspace_root.display());
     println!("{} {}\n", "System rules loaded:".bold(), session.system_prompt.lines().count());
 
-    println!("Type your instructions below. Commands: /provider <name>, /status, /ledger, /compact, /skills, /exit\n");
+    println!(
+        "Type your instructions below (use @path/to/file to attach files).\nCommands: /provider <name>, /status, /ledger, /quota, /plan, /sessions, /resume <id>, /compact, /skills, /exit\n"
+    );
 
     let mut next_prompt = initial_prompt;
 
@@ -28,7 +34,11 @@ pub async fn run_interactive_loop(
             p
         } else {
             let active_provider = router.pinned_entry.as_deref().unwrap_or("auto-pool");
-            print!("{}[{}]> ", "harness".bright_green().bold(), active_provider.bright_yellow());
+            print!(
+                "{}[{}]> ",
+                "harness".bright_green().bold(),
+                active_provider.bright_yellow()
+            );
             io::stdout().flush()?;
 
             let mut line = String::new();
@@ -60,6 +70,100 @@ pub async fn run_interactive_loop(
                     print_ledger_summary(&router.ledger);
                     continue;
                 }
+                "/quota" => {
+                    let readiness = router.provider_readiness();
+                    let statuses = router.ledger.quota_statuses(&readiness);
+                    println!("\n{}", "--- Provider Quotas & Rotation ---".bold());
+                    for st in statuses {
+                        let flag = if st.paused {
+                            "[PAUSED]".yellow()
+                        } else if st.cooling_down {
+                            format!("[COOLDOWN {}s]", st.cooldown_remaining_secs).red()
+                        } else if st.exhausted {
+                            "[EXHAUSTED]".red()
+                        } else if st.in_rotation {
+                            "[READY]".green()
+                        } else {
+                            "[UNCONFIGURED]".dimmed()
+                        };
+                        let tok_pct = st
+                            .pct_tokens
+                            .map(|p| format!(" ({:.1}%)", p))
+                            .unwrap_or_default();
+                        println!(
+                            "  {:<22} {:<16} tokens: {}/{}{}  reqs: {}/{}",
+                            st.provider.bright_white(),
+                            flag,
+                            st.daily_tokens,
+                            st.token_quota,
+                            tok_pct,
+                            st.daily_requests,
+                            st.request_quota
+                        );
+                    }
+                    println!();
+                    continue;
+                }
+                "/plan" => {
+                    if session.plan_state.checklist.is_empty() {
+                        println!("No active plan steps yet.");
+                    } else {
+                        println!("\n{}", "--- Active Plan Checklist ---".bold());
+                        for step in &session.plan_state.checklist {
+                            println!("  {}", step);
+                        }
+                        if !session.plan_state.touched_files.is_empty() {
+                            let names: Vec<String> = session
+                                .plan_state
+                                .touched_files
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect();
+                            println!("  Touched files: {}", names.join(", "));
+                        }
+                        println!();
+                    }
+                    continue;
+                }
+                "/sessions" => {
+                    let sessions = list_agy_sessions(Some(&session.workspace_root));
+                    println!("\nFound {} sessions (showing top 10):", sessions.len());
+                    for s in sessions.into_iter().take(10) {
+                        let preview = s.title.or(s.preview).unwrap_or_default();
+                        println!(
+                            "  {} [{:?}] ({} msgs) {}",
+                            s.session_id.bright_cyan(),
+                            s.kind,
+                            s.message_count,
+                            preview.dimmed()
+                        );
+                    }
+                    println!();
+                    continue;
+                }
+                "/resume" => {
+                    if let Some(target_id) = parts.get(1) {
+                        let _ = save_session(&session);
+                        let ws = session.workspace_root.clone();
+                        match load_session(&ws, target_id)
+                            .or_else(|_| import_agy_session(target_id, &ws))
+                        {
+                            Ok(loaded) => {
+                                let _ = save_session(&loaded);
+                                println!(
+                                    "Switched to session {} ({} messages).",
+                                    loaded.session_id.bright_cyan(),
+                                    loaded.messages.len()
+                                );
+                                session = loaded;
+                            }
+                            Err(e) => println!("{} {}", "[Error]".red(), e),
+                        }
+                    } else {
+                        println!("Usage: /resume <session_id>");
+                    }
+                    continue;
+                }
                 "/provider" => {
                     if parts.len() > 1 {
                         let name = parts[1];
@@ -82,7 +186,8 @@ pub async fn run_interactive_loop(
                         128000,
                         &router.config.routing,
                         router.ollama.as_ref(),
-                    ).await;
+                    )
+                    .await;
                     if compacted {
                         println!("{}", "Session successfully compacted.".green());
                         let _ = save_session(&session);
@@ -100,108 +205,133 @@ pub async fn run_interactive_loop(
                     continue;
                 }
                 _ => {
-                    println!("Unknown command: {}. Available: /provider, /status, /compact, /skills, /exit", parts[0]);
+                    println!(
+                        "Unknown command: {}. Available: /provider, /status, /ledger, /quota, /plan, /sessions, /resume, /compact, /skills, /exit",
+                        parts[0]
+                    );
                     continue;
                 }
             }
         }
 
-        // Add user message
-        session.messages.push(CanonicalMessage {
-            id: format!("usr_{}", Utc::now().timestamp_millis()),
-            role: Role::User,
-            content: input.clone(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            timestamp: Utc::now().to_rfc3339(),
-            provider_entry: None,
+        // Run turn via shared event-driven AgentEngine
+        let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let printer = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::ContextAttached { files } => {
+                        println!("{} {}", "[Attached]".cyan(), files.join(", "));
+                    }
+                    AgentEvent::Thinking { provider_hint, .. } => {
+                        print!("{}", format!("Thinking ({})... ", provider_hint).dimmed());
+                        let _ = io::stdout().flush();
+                    }
+                    AgentEvent::FocusUpdated { focus } => {
+                        println!("\n{} {}", "[Focus]".bright_magenta(), focus);
+                    }
+                    AgentEvent::PlanUpdated { steps } => {
+                        println!("\n{}", "[Plan Updated]".bright_cyan());
+                        for s in steps {
+                            let icon = match s.status.as_str() {
+                                "done" => "[x]".green(),
+                                "in_progress" => "[>]".yellow(),
+                                "failed" => "[!]".red(),
+                                "skipped" => "[-]".dimmed(),
+                                _ => "[ ]".white(),
+                            };
+                            println!("  {} {}", icon, s.title);
+                        }
+                    }
+                    AgentEvent::AssistantMessage { provider, content } => {
+                        print!("\r                                        \r");
+                        println!("\n{}:\n{}", format!("[{}]", provider).bright_blue(), content);
+                    }
+                    AgentEvent::ToolProposed {
+                        name,
+                        summary,
+                        diff_preview,
+                        needs_approval,
+                        ..
+                    } => {
+                        print!("\r                                        \r");
+                        if !needs_approval {
+                            println!(
+                                "{} {} ({})",
+                                "[Tool]".bright_magenta(),
+                                name.bold(),
+                                summary.dimmed()
+                            );
+                        }
+                        if let Some(diff) = diff_preview {
+                            if !needs_approval {
+                                println!("{}", diff.dimmed());
+                            }
+                        }
+                    }
+                    AgentEvent::ToolCompleted {
+                        success,
+                        output_preview,
+                        ..
+                    } => {
+                        let first_line = output_preview.lines().next().unwrap_or("");
+                        if success {
+                            println!("   {} {}", "[OK]".green(), first_line.dimmed());
+                        } else {
+                            println!("   {} {}", "[Failed]".red(), first_line);
+                        }
+                    }
+                    AgentEvent::SessionSaved { filename } => {
+                        println!("{}", format!("[State saved to {:?}]", filename).dimmed());
+                    }
+                    AgentEvent::Error { message } => {
+                        print!("\r                                        \r");
+                        println!("{} {}", "[Error]".red().bold(), message);
+                    }
+                    AgentEvent::TurnFinished { cancelled } => {
+                        if cancelled {
+                            println!("{}", "[Turn cancelled]".yellow());
+                        }
+                    }
+                }
+            }
         });
 
-        // Run agent tool execution loop for this turn
-        let tools_def = registry.get_definitions();
-        let max_tool_iterations = 25;
-        let mut iteration = 0;
-
-        while iteration < max_tool_iterations {
-            iteration += 1;
-
-            print!("{}", "Thinking... ".dimmed());
-            io::stdout().flush()?;
-
-            let res = router.complete(&mut session, &tools_def, None).await;
-            print!("\r               \r"); // clear thinking prompt
-
-            let (completion, used_entry) = match res {
-                Ok(pair) => pair,
-                Err(e) => {
-                    println!("{} {}", "[Error]".red().bold(), e);
-                    break;
+        run_turn(
+            &mut session,
+            &mut router,
+            &registry,
+            input,
+            tx,
+            cancel_flag,
+            |tool_name, summary, diff_preview| async move {
+                println!(
+                    "\n{} Agent wants to run {}:\n  {}",
+                    "[Permission]".bright_yellow().bold(),
+                    tool_name.bold(),
+                    summary
+                );
+                if let Some(diff) = diff_preview {
+                    println!("{}", diff);
                 }
-            };
-
-            // Print thoughts / content if any
-            if !completion.content.is_empty() {
-                println!("\n{}:\n{}", format!("[{}]", used_entry).bright_blue(), completion.content);
-            }
-
-            if completion.tool_calls.is_empty() {
-                // Done with turn
-                session.messages.push(CanonicalMessage {
-                    id: format!("ast_{}", Utc::now().timestamp_millis()),
-                    role: Role::Assistant,
-                    content: completion.content,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    timestamp: Utc::now().to_rfc3339(),
-                    provider_entry: Some(used_entry),
-                });
-                break;
-            }
-
-            // Append assistant message with tool calls
-            session.messages.push(CanonicalMessage {
-                id: format!("ast_{}", Utc::now().timestamp_millis()),
-                role: Role::Assistant,
-                content: completion.content,
-                tool_calls: completion.tool_calls.clone(),
-                tool_call_id: None,
-                timestamp: Utc::now().to_rfc3339(),
-                provider_entry: Some(used_entry),
-            });
-
-            // Execute each tool call
-            for tc in completion.tool_calls {
-                println!("{} {}({})", "-> Tool:".bright_yellow().bold(), tc.name.bold(), tc.arguments_json);
-
-                let exec_res = registry.execute(&tc.name, tc.arguments_json.clone(), &session.workspace_root).await;
-
-                let output_snippet = if exec_res.output.len() > 300 {
-                    format!("{}... [truncated]", &exec_res.output[..300])
+                print!("Allow? [y=yes / n=no / a=always for this session]: ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line).is_ok() {
+                    match line.trim().to_lowercase().as_str() {
+                        "y" | "yes" => ApprovalDecision::Approve,
+                        "a" | "always" => ApprovalDecision::ApproveAlwaysSession,
+                        _ => ApprovalDecision::Deny,
+                    }
                 } else {
-                    exec_res.output.clone()
-                };
-
-                if exec_res.success {
-                    println!("   {} {}", "[Output]".green(), output_snippet);
-                } else {
-                    println!("   {} {}", "[Failed]".red(), output_snippet);
+                    ApprovalDecision::Deny
                 }
+            },
+        )
+        .await;
 
-                session.messages.push(CanonicalMessage {
-                    id: format!("tool_{}", Utc::now().timestamp_millis()),
-                    role: Role::Tool,
-                    content: exec_res.output,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(tc.id),
-                    timestamp: Utc::now().to_rfc3339(),
-                    provider_entry: None,
-                });
-            }
-        }
-
-        // Save session after turn
-        let saved_path = save_session(&session)?;
-        println!("{}", format!("[State saved to {:?}]", saved_path.file_name().unwrap_or_default()).dimmed());
+        let _ = printer.await;
     }
 
     Ok(())
