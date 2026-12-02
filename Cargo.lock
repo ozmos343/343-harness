@@ -664,6 +664,7 @@ dependencies = [
  "colored",
  "crossterm",
  "dirs",
+ "futures-util",
  "ratatui",
  "router",
  "serde",

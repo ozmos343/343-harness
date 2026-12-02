@@ -86,6 +86,21 @@ enum Commands {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Launch the embedded Antigravity-style graphical web UI
+    Ui {
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short, long)]
+        port: Option<u16>,
+        #[arg(short, long)]
+        token: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 #[tokio::main]
@@ -138,8 +153,58 @@ async fn main() -> anyhow::Result<()> {
                 .or_else(|| std::env::var("HARNESS_PORT").ok().and_then(|v| v.parse().ok()))
                 .unwrap_or(8085);
             let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
+            let ws = std::env::current_dir().unwrap_or_default();
             let router = PoolRouter::new(router_config);
-            server::run_server(router, &host, resolved_port, resolved_token).await?;
+            server::run_server(
+                router,
+                &host,
+                resolved_port,
+                resolved_token,
+                ws,
+                PermissionPolicy::Ask,
+            )
+            .await?;
+        }
+
+        Commands::Ui {
+            workspace,
+            host,
+            port,
+            token,
+            yes,
+            no_open,
+        } => {
+            let resolved_port = port
+                .or_else(|| std::env::var("HARNESS_PORT").ok().and_then(|v| v.parse().ok()))
+                .unwrap_or(8085);
+            let resolved_token = token.or_else(|| std::env::var("HARNESS_API_TOKEN").ok());
+            let ws = workspace.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let policy = if yes {
+                PermissionPolicy::Auto
+            } else {
+                PermissionPolicy::Ask
+            };
+            let url = format!("http://{}:{}/", host, resolved_port);
+
+            if !no_open {
+                let open_url = url.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    open_browser(&open_url);
+                });
+            }
+
+            // If a daemon is already bound to this port, keep browser open and exit cleanly.
+            if std::net::TcpStream::connect(format!("{}:{}", host, resolved_port)).is_ok() {
+                println!("343-harness server already running at {}", url);
+                if !no_open {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                return Ok(());
+            }
+
+            let router = PoolRouter::new(router_config);
+            server::run_server(router, &host, resolved_port, resolved_token, ws, policy).await?;
         }
 
         Commands::Tui {
@@ -257,4 +322,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }
