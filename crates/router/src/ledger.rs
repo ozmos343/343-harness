@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
@@ -33,7 +33,7 @@ pub struct ProviderUsageSummary {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: f64,
-    pub key_breakdown: HashMap<String, KeyUsageSummary>,
+    pub key_breakdown: BTreeMap<String, KeyUsageSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -58,7 +58,7 @@ pub struct LedgerStats {
     pub calls_today: u64,
     pub tokens_today: u64,
     pub cost_today: f64,
-    pub by_provider: HashMap<String, ProviderUsageSummary>,
+    pub by_provider: BTreeMap<String, ProviderUsageSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
