@@ -89,7 +89,7 @@
   /* Center Chat */
   .center { display: flex; flex-direction: column; overflow: hidden; background: var(--bg); position: relative; }
   .chat-stream { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
-  .msg { max-width: 920px; width: 100%; margin: 0 auto; border-radius: 8px; padding: 10px 14px; border: 1px solid var(--border); background: var(--panel); }
+  .msg { flex-shrink: 0; max-width: 920px; width: 100%; margin: 0 auto; border-radius: 8px; padding: 10px 14px; border: 1px solid var(--border); background: var(--panel); }
   .msg.user { background: #142235; border-color: #244062; }
   .msg.assistant { background: var(--panel); }
   .msg.error { background: rgba(248, 113, 113, 0.1); border-color: var(--red); }
@@ -103,7 +103,7 @@
   .msg-body pre code { background: none; padding: 0; }
 
   /* Tool Card */
-  .tool-card { max-width: 920px; width: 100%; margin: 0 auto; border: 1px solid var(--border); border-radius: 7px; background: #10151e; overflow: hidden; }
+  .tool-card { flex-shrink: 0; max-width: 920px; width: 100%; margin: 0 auto; border: 1px solid var(--border); border-radius: 7px; background: #10151e; overflow: hidden; }
   .tool-hdr { padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-family: var(--font-mono); font-size: 12px; background: var(--panel-2); }
   .tool-body { padding: 8px 12px; font-family: var(--font-mono); font-size: 11.5px; white-space: pre-wrap; border-top: 1px solid var(--border); max-height: 260px; overflow-y: auto; }
   .diff-add { color: var(--green); }
@@ -407,11 +407,38 @@ async function loadSession(sessionId) {
   stream.innerHTML = '';
   appendMessage('system', 'Session Loaded', `${s.session_id} | Workspace: ${s.workspace_root} | ${(s.active_skills || []).length} skills loaded`);
 
-  (s.messages || []).slice(-40).forEach(m => {
-    if (!m.content || !m.content.trim()) return;
-    if (m.role === 'user') appendMessage('user', 'you', m.content);
-    else if (m.role === 'assistant') appendMessage('assistant', m.provider_entry || 'assistant', m.content);
-    else if (m.role === 'tool') appendToolCard('tool', 'result', null, m.content.slice(0, 300), true);
+  const allMsgs = s.messages || [];
+  const toolMeta = {};
+  allMsgs.forEach(m => {
+    (m.tool_calls || []).forEach(tc => {
+      const a = tc.arguments_json || {};
+      const hint = a.path || a.Path || a.command || a.CommandLine || a.pattern || a.focus || '';
+      toolMeta[tc.id] = { name: tc.name || 'tool', hint: String(hint).slice(0, 60) };
+    });
+  });
+
+  // Start near the last 60 messages, aligning to a user message if nearby so context makes sense
+  let startIdx = Math.max(0, allMsgs.length - 60);
+  while (startIdx > 0 && startIdx < allMsgs.length - 10 && allMsgs[startIdx].role !== 'user') {
+    startIdx++;
+  }
+  if (allMsgs.length > 0 && allMsgs[startIdx].role !== 'user') {
+    startIdx = Math.max(0, allMsgs.length - 60);
+  }
+
+  allMsgs.slice(startIdx).forEach(m => {
+    const txt = (m.content || '').trim();
+    if (m.role === 'user') {
+      if (txt) appendMessage('user', 'you', m.content);
+    } else if (m.role === 'assistant') {
+      if (txt) appendMessage('assistant', m.provider_entry || 'assistant', m.content);
+    } else if (m.role === 'tool') {
+      const meta = toolMeta[m.tool_call_id] || {};
+      const tName = meta.name || 'tool';
+      const firstLine = txt.split('\n')[0].slice(0, 70);
+      const summary = meta.hint || firstLine || 'completed';
+      appendToolCard(tName, summary, null, txt.slice(0, 500), !txt.startsWith('Error'));
+    }
   });
 
   refreshSessions();
